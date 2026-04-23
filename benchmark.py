@@ -170,6 +170,18 @@ class PhaseResult:
 
 # ── Streaming request ────────────────────────────────────────────────────────
 
+STREAM_TOKEN_FIELDS = ("content", "reasoning_content", "reasoning")
+
+
+def extract_stream_text(delta: Dict) -> str:
+    """Return the streamed text fragment from a completion delta."""
+    for field_name in STREAM_TOKEN_FIELDS:
+        value = delta.get(field_name)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 async def streaming_request(
     client: httpx.AsyncClient,
     model: Optional[str],
@@ -225,7 +237,7 @@ async def streaming_request(
                 if not choices:
                     continue
                 delta = choices[0].get("delta", {})
-                if delta.get("content"):
+                if extract_stream_text(delta):
                     now = time.monotonic()
                     if first_token_t is None:
                         first_token_t = now

@@ -55,6 +55,8 @@ All requests use **streaming** (`stream: true`) via the OpenAI-compatible `/v1/c
 
 Works with any serving stack that exposes an OpenAI-compatible API (vLLM, TGI, Triton, custom proxies, etc.). The `--ignore-eos` flag is vLLM-specific; use `--no-ignore-eos` for other stacks.
 
+For reasoning models that stream `reasoning_content` or `reasoning` before visible `content`, the benchmark treats those deltas as generated tokens for TTFT and throughput measurement.
+
 ---
 
 ## Output
@@ -108,7 +110,7 @@ The report is also saved as structured JSON for easy sharing. The `capacity_decl
 
 ## Interpreting results
 
-**TTFT P50 / P95**: Time from sending the request to receiving the first output token. P50 is the median, P95 means 95% of requests received their first token within this time. The target is P95 &le; 4.0s.
+**TTFT P50 / P95**: Time from sending the request to receiving the first streamed token. For models that separate reasoning and visible output, TTFT includes the first reasoning token. P50 is the median, P95 means 95% of requests received their first token within this time. The target is P95 &le; 4.0s.
 
 **Throughput (tok/s/req)**: Tokens generated per second for each individual request, measured from first token to last token (excludes TTFT). The target is &ge; 20 tok/s/req.
 
@@ -124,6 +126,7 @@ The report is also saved as structured JSON for easy sharing. The `capacity_decl
 |---------|----------|
 | Connection refused | Check that your server is running and the URL is correct |
 | All requests fail | Check server logs; try a single curl request to the endpoint |
+| Many "failed" requests on reasoning models | Upgrade to the latest benchmark version so streamed `reasoning_content` is counted correctly |
 | TTFT too high | May indicate GPU memory pressure or high prompt-processing load |
 | Throughput too low | Check GPU utilization; ensure no other workloads share the GPU |
 | Errors at high concurrency | Expected - the benchmark is finding your node's limit |
