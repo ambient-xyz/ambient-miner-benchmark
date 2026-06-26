@@ -190,7 +190,11 @@ async def streaming_request(
     timeout: float,
     extra_body: Optional[dict] = None,
 ) -> RequestMetrics:
-    """Send a single streaming chat-completion request, measure TTFT + throughput."""
+    """Send a single streaming chat completion request and measure latency.
+
+    Returns :class:`RequestMetrics` with TTFT, throughput, and token counts
+    populated, or an ``error`` attribute set on failure.
+    """
     m = RequestMetrics()
 
     payload: Dict = {
@@ -280,9 +284,11 @@ async def run_load_test(
     extra_body: Optional[dict] = None,
     show_progress: bool = True,
 ) -> PhaseResult:
-    """
-    Maintain *concurrency* back-to-back streaming workers for *duration* seconds.
-    Returns aggregate metrics.
+    """Run a sustained load test at fixed concurrency for *duration* seconds.
+
+    Spawns *concurrency* back-to-back streaming workers and collects
+    per-request metrics until the duration elapses.  Returns a
+    :class:`PhaseResult` with aggregated TTFT, throughput, and error counts.
     """
     results: List[RequestMetrics] = []
     stop = asyncio.Event()
@@ -558,13 +564,14 @@ def save_report(
             "test_duration_actual_seconds": round(main.duration_actual, 1),
         },
     }
-    with open(output_file, "w") as f:
+    with open(output_file, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 async def run_benchmark(args: argparse.Namespace) -> None:
+    """Execute the full benchmark pipeline: connectivity, warmup, load test, and max-concurrency search."""
     url = args.url.rstrip("/")
     extra_body: Dict = {}
     if args.ignore_eos:
@@ -614,7 +621,6 @@ async def run_benchmark(args: argparse.Namespace) -> None:
     except Exception as e:
         print(f"  FAILED: {e}")
         print("  Check your --url and ensure the server is running.")
-        await client.aclose()
         return
     finally:
         await client.aclose()
@@ -687,6 +693,7 @@ async def run_benchmark(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    """Parse CLI arguments and launch the benchmark."""
     parser = argparse.ArgumentParser(
         description="Ambient Miner Benchmark Tool",
         formatter_class=argparse.RawDescriptionHelpFormatter,
