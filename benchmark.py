@@ -25,13 +25,12 @@ import argparse
 import asyncio
 import json
 import math
-import os
 import random
 import statistics
 import sys
 import time
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
 
 try:
     import httpx
@@ -149,6 +148,11 @@ class RequestMetrics:
     output_tokens: int = 0                 # tokens generated
     tps: Optional[float] = None            # tokens/sec for this request
     error: Optional[str] = None
+    # True when `output_tokens` was inferred from the number of streamed chunks because the server
+    # never sent a usable `usage.completion_tokens`. One SSE chunk is not necessarily one token, so
+    # any throughput figure derived from an inferred count is an approximation and must be reported
+    # as such rather than silently mixed in with measured counts.
+    tokens_inferred: bool = False
 
 
 @dataclass
@@ -166,20 +170,56 @@ class PhaseResult:
     tps_mean: Optional[float] = None      # per-request tokens/sec (mean)
     tps_system: Optional[float] = None    # total system tokens/sec
     error_rate: float = 0.0
+    # Number of successful requests whose token count was inferred from SSE chunk counts rather
+    # than read from `usage.completion_tokens`. Non-zero means the throughput numbers below are
+    # partly approximate; the report surfaces this instead of presenting them as measured.
+    inferred_token_counts: int = 0
 
 
 # ── Streaming request ────────────────────────────────────────────────────────
 
 STREAM_TOKEN_FIELDS = ("content", "reasoning_content", "reasoning")
 
+# Upper bound on the length of a single SSE line the client is willing to buffer.
+#
+# `aiter_lines` accumulates until it sees a newline, so a server that never emits one (whether
+# through a bug or deliberately) makes the client grow a single string without limit until the
+# process is killed. 1 MiB is far above any legitimate chat-completion chunk.
+MAX_SSE_LINE_BYTES = 1 * 1024 * 1024
 
-def extract_stream_text(delta: Dict) -> str:
-    """Return the streamed text fragment from a completion delta."""
+
+def extract_stream_text(delta: Any) -> str:
+    """Return the streamed text fragment from a completion delta.
+
+    `delta` is untrusted server output: it may be missing, explicitly ``null``, or a non-object
+    JSON value. Anything that is not a mapping yields no text rather than raising.
+    """
+    if not isinstance(delta, dict):
+        return ""
     for field_name in STREAM_TOKEN_FIELDS:
         value = delta.get(field_name)
         if isinstance(value, str) and value:
             return value
     return ""
+
+
+def extract_completion_tokens(usage: Any) -> Optional[int]:
+    """Return ``usage.completion_tokens`` when it is a usable non-negative integer count.
+
+    The value is server-supplied and was previously assigned unchecked, so a string or ``null``
+    propagated into the arithmetic below and raised a ``TypeError`` *outside* the request's
+    ``try`` block — which crashed the worker task, permanently reducing the achieved concurrency
+    while the run still reported the configured value. Reject anything that is not an integer
+    (``bool`` included, since it is an ``int`` subclass in Python) and fall back to the chunk count.
+    """
+    if not isinstance(usage, dict):
+        return None
+    value = usage.get("completion_tokens")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0:
+        return None
+    return value
 
 
 async def streaming_request(
@@ -205,7 +245,13 @@ async def streaming_request(
     if extra_body:
         payload.update(extra_body)
 
-    t_start = time.monotonic()
+    # `time.perf_counter` rather than `time.monotonic`: both are monotonic, but on Windows
+    # `time.monotonic` is backed by GetTickCount64 and advances in ~15.6 ms steps. This tool reports
+    # time-to-first-token in milliseconds and derives tokens/sec from inter-token deltas, so a 15.6 ms
+    # quantum is larger than the quantity being measured — fast responses recorded `total_time == 0.0`
+    # and produced no throughput figure at all. `perf_counter` uses the high-resolution counter
+    # (sub-microsecond) and is the documented choice for measuring short intervals.
+    t_start = time.perf_counter()
     first_token_t: Optional[float] = None
     last_token_t: Optional[float] = None
     chunk_count = 0
@@ -217,6 +263,11 @@ async def streaming_request(
         ) as resp:
             resp.raise_for_status()
             async for raw_line in resp.aiter_lines():
+                # Guard against a server that streams without ever terminating a line.
+                if len(raw_line) > MAX_SSE_LINE_BYTES:
+                    raise ValueError(
+                        f"SSE line exceeded {MAX_SSE_LINE_BYTES} bytes; aborting request"
+                    )
                 line = raw_line.strip()
                 if not line.startswith("data:"):
                     continue
@@ -227,18 +278,24 @@ async def streaming_request(
                     evt = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
-
-                # Capture usage if present
-                usage = evt.get("usage")
-                if usage and "completion_tokens" in usage:
-                    usage_tokens = usage["completion_tokens"]
-
-                choices = evt.get("choices", [])
-                if not choices:
+                # A well-formed JSON document that is not an object (a bare list, number or
+                # string) has no `.get`; treat it as an unusable event rather than an error.
+                if not isinstance(evt, dict):
                     continue
-                delta = choices[0].get("delta", {})
-                if extract_stream_text(delta):
-                    now = time.monotonic()
+
+                # Capture usage if present and usable.
+                tokens = extract_completion_tokens(evt.get("usage"))
+                if tokens is not None:
+                    usage_tokens = tokens
+
+                choices = evt.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                first_choice = choices[0]
+                if not isinstance(first_choice, dict):
+                    continue
+                if extract_stream_text(first_choice.get("delta")):
+                    now = time.perf_counter()
                     if first_token_t is None:
                         first_token_t = now
                     last_token_t = now
@@ -246,23 +303,27 @@ async def streaming_request(
 
     except Exception as e:
         m.error = str(e)
-        m.total_time = time.monotonic() - t_start
+        m.total_time = time.perf_counter() - t_start
         return m
 
-    t_end = time.monotonic()
+    t_end = time.perf_counter()
     m.total_time = t_end - t_start
 
     if first_token_t is not None:
         m.ttft = first_token_t - t_start
 
-    m.output_tokens = usage_tokens if usage_tokens is not None else chunk_count
+    if usage_tokens is not None:
+        m.output_tokens = usage_tokens
+    else:
+        m.output_tokens = chunk_count
+        m.tokens_inferred = True
 
     # Throughput = output tokens / generation time (first token → last token)
     if (first_token_t and last_token_t
             and last_token_t > first_token_t and m.output_tokens > 1):
         m.generation_time = last_token_t - first_token_t
         m.tps = (m.output_tokens - 1) / m.generation_time
-    elif m.output_tokens and m.total_time and m.total_time > 0:
+    elif m.output_tokens > 0 and m.total_time is not None and m.total_time > 0:
         m.tps = m.output_tokens / m.total_time
 
     return m
@@ -284,26 +345,36 @@ async def run_load_test(
     Maintain *concurrency* back-to-back streaming workers for *duration* seconds.
     Returns aggregate metrics.
     """
+    # `asyncio.wait` raises `ValueError: Set of Tasks/Futures is empty.` when handed an empty set,
+    # so a non-positive concurrency used to crash the run several minutes in rather than at the
+    # point the argument was supplied. Reject it up front with a message naming the argument.
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be at least 1, got {concurrency}")
+    if duration <= 0:
+        raise ValueError(f"duration must be greater than zero, got {duration}")
+
     results: List[RequestMetrics] = []
     stop = asyncio.Event()
     completed = 0
     errors = 0
 
-    client = httpx.AsyncClient(
-        base_url=url,
-        limits=httpx.Limits(
-            max_connections=concurrency * 2,
-            max_keepalive_connections=concurrency * 2,
-        ),
-    )
-
-    async def worker() -> None:
+    async def worker(client: httpx.AsyncClient) -> None:
         nonlocal completed, errors
         while not stop.is_set():
             prompt = random.choice(PROMPTS)
-            r = await streaming_request(
-                client, model, prompt, max_tokens, timeout, extra_body,
-            )
+            try:
+                r = await streaming_request(
+                    client, model, prompt, max_tokens, timeout, extra_body,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # A worker that raises stops looping, which silently lowers the real concurrency
+                # below the configured value for the rest of the phase while the report still
+                # claims the configured number. Record the failure and keep the slot working.
+                results.append(RequestMetrics(error=f"worker error: {exc}"))
+                errors += 1
+                continue
             results.append(r)
             if r.error:
                 errors += 1
@@ -311,9 +382,9 @@ async def run_load_test(
                 completed += 1
 
     async def progress_printer() -> None:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         while not stop.is_set():
-            elapsed = time.monotonic() - t0
+            elapsed = time.perf_counter() - t0
             print(
                 f"\r  [{elapsed:5.0f}s / {duration:.0f}s]  "
                 f"completed={completed}  errors={errors}",
@@ -322,24 +393,50 @@ async def run_load_test(
             await asyncio.sleep(1)
         print()  # newline after progress
 
-    t_start = time.monotonic()
-    workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
-    progress_task = (
-        asyncio.create_task(progress_printer()) if show_progress else None
-    )
+    t_start = time.perf_counter()
+    # `async with` guarantees the connection pool is closed even if the phase is cancelled or
+    # raises. The previous explicit `aclose()` at the end of the function was skipped on any early
+    # exit, leaking sockets and file descriptors across the three phases of a run.
+    async with httpx.AsyncClient(
+        base_url=url,
+        limits=httpx.Limits(
+            max_connections=concurrency * 2,
+            max_keepalive_connections=concurrency * 2,
+        ),
+    ) as client:
+        workers = [
+            asyncio.create_task(worker(client)) for _ in range(concurrency)
+        ]
+        progress_task = (
+            asyncio.create_task(progress_printer()) if show_progress else None
+        )
 
-    await asyncio.sleep(duration)
-    stop.set()
+        try:
+            await asyncio.sleep(duration)
+        finally:
+            stop.set()
 
-    # Wait for in-flight requests to finish
-    done, pending = await asyncio.wait(workers, timeout=timeout + 10)
-    for t in pending:
-        t.cancel()
-    if progress_task:
-        progress_task.cancel()
+        # Wait for in-flight requests to finish.
+        _done, pending = await asyncio.wait(workers, timeout=timeout + 10)
+        for t in pending:
+            t.cancel()
+        if progress_task:
+            progress_task.cancel()
+        # Await the cancelled tasks before the client is closed. Without this the tasks were left
+        # to be finalized later, which produced "Task was destroyed but it is pending" warnings and
+        # let a worker touch the connection pool after `aclose()`. `return_exceptions=True` keeps a
+        # cancellation or a late failure from masking the phase result.
+        cleanup = [*pending]
+        if progress_task:
+            cleanup.append(progress_task)
+        if cleanup:
+            await asyncio.gather(*cleanup, return_exceptions=True)
+        if show_progress:
+            # The progress printer may have been cancelled mid-line; terminate that line so the
+            # next section does not start on top of it.
+            print()
 
-    t_end = time.monotonic()
-    await client.aclose()
+        t_end = time.perf_counter()
 
     # ── Compute aggregate stats ──
     ok = [r for r in results if r.error is None and r.ttft is not None]
@@ -350,6 +447,7 @@ async def run_load_test(
         total_requests=len(results),
         successful=len(ok),
         failed=len(results) - len(ok),
+        inferred_token_counts=sum(1 for r in ok if r.tokens_inferred),
         error_rate=((len(results) - len(ok)) / len(results) * 100)
         if results else 0,
     )
@@ -384,6 +482,13 @@ async def find_max_concurrency(
     Ramp concurrency upward from *base_concurrency* until performance targets
     are no longer met.  Returns the highest passing concurrency.
     """
+    # `int(math.ceil(c * 1.5))` never grows for `c <= 0`, so the level-building loop below spun
+    # forever appending the same value. Reject the input instead of hanging.
+    if base_concurrency < 1:
+        raise ValueError(
+            f"base_concurrency must be at least 1, got {base_concurrency}"
+        )
+
     max_passing = base_concurrency
 
     # Build test levels: ~1.5x steps up to 512
@@ -411,8 +516,9 @@ async def find_max_concurrency(
         pass_tps = (phase.tps_median is not None
                     and phase.tps_median >= TPS_PER_REQUEST_TARGET)
 
-        ttft_str = f"{phase.ttft_p95:.3f}s" if phase.ttft_p95 else "N/A"
-        tps_str = f"{phase.tps_median:.1f}" if phase.tps_median else "N/A"
+        # `if phase.ttft_p95` would render a genuine 0.0 s measurement as "N/A"; compare to None.
+        ttft_str = f"{phase.ttft_p95:.3f}s" if phase.ttft_p95 is not None else "N/A"
+        tps_str = f"{phase.tps_median:.1f}" if phase.tps_median is not None else "N/A"
         ok = "PASS" if pass_ttft else "FAIL"
         ok2 = "PASS" if pass_tps else "FAIL"
         print(f"    TTFT P95: {ttft_str} [{ok}]  |  "
@@ -492,12 +598,21 @@ def print_report(
     print(f"   Successful                : {main.successful}")
     print(f"   Failed                    : {main.failed}")
     print(f"   Error rate                : {main.error_rate:.1f}%")
-    if main.tps_median:
+    # `if main.tps_median:` hid a legitimate 0.0 result; `is not None` distinguishes
+    # "measured zero" from "not measured".
+    if main.tps_median is not None:
         print(f"   Per-request tok/s (median) : {main.tps_median:.1f}")
-    if main.tps_mean:
+    if main.tps_mean is not None:
         print(f"   Per-request tok/s (mean)   : {main.tps_mean:.1f}")
-    if main.tps_system:
+    if main.tps_system is not None:
         print(f"   System tok/s (measured)    : {main.tps_system:,.0f}")
+    if main.inferred_token_counts:
+        # Throughput derived from SSE chunk counts is an approximation: one chunk is not
+        # necessarily one token. Say so rather than presenting it as a measured figure.
+        print(f"   Token counts inferred      : "
+              f"{main.inferred_token_counts}/{main.successful} requests "
+              f"(server sent no usable usage.completion_tokens; "
+              f"throughput above is approximate)")
 
     print(sep)
 
@@ -525,8 +640,10 @@ def save_report(
         "capacity_declaration": {
             "max_concurrent_generations": max_concurrency,
             "max_concurrency_fully_tested": max_conc_tested,
+            # `if main.tps_system` would serialize a measured 0.0 as `null`, which reads as
+            # "not measured" to whoever consumes the report. Compare against None throughout.
             "sustainable_tokens_per_sec": round(main.tps_system, 1)
-            if main.tps_system else None,
+            if main.tps_system is not None else None,
             "ttft_p50_seconds": round(main.ttft_p50, 3)
             if main.ttft_p50 is not None else None,
             "ttft_p95_seconds": round(main.ttft_p95, 3)
@@ -550,12 +667,16 @@ def save_report(
             "failed_requests": main.failed,
             "error_rate_pct": round(main.error_rate, 2),
             "per_request_tps_median": round(main.tps_median, 1)
-            if main.tps_median else None,
+            if main.tps_median is not None else None,
             "per_request_tps_mean": round(main.tps_mean, 1)
-            if main.tps_mean else None,
+            if main.tps_mean is not None else None,
             "system_tps": round(main.tps_system, 1)
-            if main.tps_system else None,
+            if main.tps_system is not None else None,
             "test_duration_actual_seconds": round(main.duration_actual, 1),
+            # Consumers of this report need to know whether the throughput figures were read from
+            # the server's usage accounting or inferred from SSE chunk counts.
+            "requests_with_inferred_token_counts": main.inferred_token_counts,
+            "token_counts_fully_measured": main.inferred_token_counts == 0,
         },
     }
     with open(output_file, "w") as f:
@@ -584,40 +705,51 @@ async def run_benchmark(args: argparse.Namespace) -> None:
     # ── Step 1: Connectivity & model detection ──
     print("[1/4] Checking connectivity ...")
     model = args.model
-    client = httpx.AsyncClient(base_url=url, timeout=30)
-    try:
-        # Try /v1/models first
-        if not model:
-            try:
-                r = await client.get("/v1/models")
-                r.raise_for_status()
-                models = r.json().get("data", [])
-                if models:
-                    model = models[0]["id"]
-            except Exception:
-                pass
+    # `async with` closes the probe client on every path, including cancellation. The previous
+    # code called `aclose()` twice on the failure path (once in `except`, once in `finally`).
+    async with httpx.AsyncClient(base_url=url, timeout=30) as client:
+        try:
+            # Try /v1/models first
+            if not model:
+                try:
+                    r = await client.get("/v1/models")
+                    r.raise_for_status()
+                    models = r.json().get("data", [])
+                    if isinstance(models, list) and models:
+                        first = models[0]
+                        if isinstance(first, dict) and isinstance(first.get("id"), str):
+                            model = first["id"]
+                except Exception as exc:
+                    # `except Exception: pass` hid the reason model auto-detection failed, so an
+                    # authentication or routing problem surfaced later as a confusing error
+                    # against a nameless model. Report it and continue, since the probe request
+                    # below can still discover the model name.
+                    print(f"  Model auto-detection via /v1/models failed: {exc}")
+                    print("  Continuing; the model name will be read from the probe response.")
 
-        # Verify with a real request
-        test_payload: Dict = {
-            "messages": [{"role": "user", "content": "Hi"}],
-            "max_completion_tokens": 4,
-            "temperature": 0,
-        }
-        if model:
-            test_payload["model"] = model
-        r = await client.post("/v1/chat/completions", json=test_payload)
-        r.raise_for_status()
-        resp_model = r.json().get("model", model or "unknown")
-        if not model:
-            model = resp_model
-        print(f"  Connected. Model: {model}")
-    except Exception as e:
-        print(f"  FAILED: {e}")
-        print("  Check your --url and ensure the server is running.")
-        await client.aclose()
-        return
-    finally:
-        await client.aclose()
+            # Verify with a real request
+            test_payload: Dict = {
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_completion_tokens": 4,
+                "temperature": 0,
+            }
+            if model:
+                test_payload["model"] = model
+            r = await client.post("/v1/chat/completions", json=test_payload)
+            r.raise_for_status()
+            body = r.json()
+            resp_model = (
+                body.get("model", model or "unknown")
+                if isinstance(body, dict)
+                else (model or "unknown")
+            )
+            if not model:
+                model = resp_model
+            print(f"  Connected. Model: {model}")
+        except Exception as e:
+            print(f"  FAILED: {e}")
+            print("  Check your --url and ensure the server is running.")
+            return
 
     # ── Step 2: Warmup ──
     warmup_concurrency = min(8, args.concurrency)
@@ -743,6 +875,17 @@ Examples:
         help="Output JSON file (default: benchmark_report.json)",
     )
     args = parser.parse_args()
+    # Validate here rather than letting a non-positive value reach `asyncio.wait([])` (which raises
+    # "Set of Tasks/Futures is empty.") or the ramp-up loop (which never terminates). `parser.error`
+    # exits with status 2 and prints usage, which is the right behaviour for a bad argument.
+    if args.concurrency < 1:
+        parser.error(f"--concurrency must be at least 1 (got {args.concurrency})")
+    if args.duration < 1:
+        parser.error(f"--duration must be at least 1 second (got {args.duration})")
+    if args.max_tokens < 1:
+        parser.error(f"--max-tokens must be at least 1 (got {args.max_tokens})")
+    if args.timeout <= 0:
+        parser.error(f"--timeout must be greater than zero (got {args.timeout})")
     asyncio.run(run_benchmark(args))
 
 
